@@ -1,0 +1,5 @@
+{
+  "name": "@hermes/agent-brain-vendor",
+  "private": true,
+  "type": "module"
+}

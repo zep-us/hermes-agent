@@ -1,0 +1,7 @@
+name: brain
+version: 0.1.0
+description: "Brain-backed seniority memory provider: local episodic life-log, idle consolidation, and long-term recall."
+hooks:
+  - on_session_end
+  - on_memory_write
+  - on_delegation

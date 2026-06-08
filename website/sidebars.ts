@@ -208,6 +208,7 @@ const sidebars: SidebarsConfig = {
             'developer-guide/agent-loop',
             'developer-guide/prompt-assembly',
             'developer-guide/context-compression-and-caching',
+            'developer-guide/brain-seniority-memory',
             'developer-guide/gateway-internals',
             'developer-guide/session-storage',
             'developer-guide/provider-runtime',
