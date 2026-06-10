@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -19,10 +20,16 @@ import subprocess
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List
+from typing import Any, Dict, Iterable, List, Optional
+from urllib.parse import urlsplit
 
 from agent.memory_provider import MemoryProvider
 from tools.registry import tool_error, tool_result
+
+try:  # Import-layer fail-open: a missing/broken client cannot break the provider.
+    from .b200_client import B200LiteLLMClient
+except Exception:  # pragma: no cover - defensive
+    B200LiteLLMClient = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +94,82 @@ def _tokens(text: str) -> set[str]:
     }
 
 
+def _coerce_vec(value: Any) -> Optional[List[float]]:
+    """Validate a stored embedding is a non-empty list of finite floats.
+
+    Returns None on any anomaly (string, dict, empty, NaN/inf, non-numeric)
+    so a malformed record_json falls back to lexical-only without raising.
+    """
+    if not isinstance(value, list) or not value:
+        return None
+    out: List[float] = []
+    for entry in value:
+        if not isinstance(entry, (int, float)) or isinstance(entry, bool):
+            return None
+        coerced = float(entry)
+        if not math.isfinite(coerced):
+            return None
+        out.append(coerced)
+    return out
+
+
+def _cosine(a: List[float], b: List[float]) -> float:
+    """Pure-stdlib cosine similarity. Guards zero-norm and length mismatch -> 0.0."""
+    if len(a) != len(b):
+        return 0.0
+    dot = 0.0
+    norm_a = 0.0
+    norm_b = 0.0
+    for x, y in zip(a, b):
+        dot += x * y
+        norm_a += x * x
+        norm_b += y * y
+    if norm_a <= 0.0 or norm_b <= 0.0:
+        return 0.0
+    return dot / (math.sqrt(norm_a) * math.sqrt(norm_b))
+
+
+# Secret redaction at the GPU boundary. Hermes already masks secrets inside the
+# JS Brain hippocampus, but consolidation/embedding can fall back to a path where
+# the JS Brain never ran (brain-unavailable / brain-failed). To guarantee no raw
+# secret ever leaves the box to the b200 LiteLLM, we re-apply the SAME detectors
+# (1:1 port of vendor/agent-brain/src/hippocampus-secret-policy.js) to any text
+# before it is handed to embed()/consolidation_advisory().
+_SECRET_PLACEHOLDER = "[REDACTED_SECRET]"
+_SECRET_PATTERNS = [
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]+?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
+    re.compile(r"\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"),
+    re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9._-]{5,}\.[A-Za-z0-9._-]{5,}\b"),
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
+]
+_BEARER_RE = re.compile(r"\b(Bearer\s+)[A-Za-z0-9._=-]{12,}\b", re.IGNORECASE)
+_INLINE_SECRET_RE = re.compile(
+    r"\b((?:access[_-]?key|api[_-]?key|authorization|client[_-]?secret|"
+    r"pass(?:word|wd)?|secret|token)\b\s*[:=]\s*)([\"']?)([^\s\"'`,;]+)(\2)",
+    re.IGNORECASE,
+)
+
+
+def _mask_secrets(text: str) -> str:
+    """Redact known secret shapes before text crosses the GPU boundary. Never raises."""
+    if not text:
+        return text
+    try:
+        masked = text
+        for pattern in _SECRET_PATTERNS:
+            masked = pattern.sub(_SECRET_PLACEHOLDER, masked)
+        masked = _BEARER_RE.sub(lambda m: f"{m.group(1)}{_SECRET_PLACEHOLDER}", masked)
+        masked = _INLINE_SECRET_RE.sub(
+            lambda m: f"{m.group(1)}{m.group(2)}{_SECRET_PLACEHOLDER}{m.group(4)}",
+            masked,
+        )
+        return masked
+    except Exception:  # pragma: no cover - masking must never break memory
+        return text
+
+
 def _json_default(value: Any) -> str:
     return str(value)
 
@@ -104,6 +187,10 @@ class BrainMemoryProvider(MemoryProvider):
         self._long_term_path: Path | None = None
         self._db_path: Path | None = None
         self._turn_index = 0
+        self._b200: Optional["B200LiteLLMClient"] = None
+        self._embed_search_enabled = False
+        self._embed_model = ""
+        self._query_vec_cache: Dict[str, Optional[List[float]]] = {}
 
     @property
     def name(self) -> str:
@@ -128,6 +215,17 @@ class BrainMemoryProvider(MemoryProvider):
         self._long_term_path = self._memory_dir / "long-term-memory.jsonl"
         self._db_path = self._memory_dir / "memory.db"
         self._init_db()
+        try:
+            self._b200 = B200LiteLLMClient.from_env() if B200LiteLLMClient else None
+        except Exception:  # pragma: no cover - never break session start
+            self._b200 = None
+        self._embed_search_enabled = bool(
+            self._b200
+            and self._b200.enabled
+            and os.environ.get("B200_MEMORY_EMBED_SEARCH", "1")
+            not in ("0", "false", "no", "")
+        )
+        self._embed_model = os.environ.get("B200_EMBED_MODEL", "BAAI/bge-m3")
         self._append_episode(
             kind="session_start",
             content=f"Hermes session {self._session_id} started on {self._platform}.",
@@ -244,6 +342,14 @@ class BrainMemoryProvider(MemoryProvider):
         if action == "status":
             episodes = self._read_episodes()
             long_term = self._read_long_term()
+            b200_enabled = bool(self._b200 and self._b200.enabled)
+            b200_status: Dict[str, Any] = {"enabled": b200_enabled}
+            if b200_enabled:
+                base_url = str(getattr(self._b200, "base_url", "") or "")
+                b200_status["host"] = urlsplit(base_url).hostname or ""
+                b200_status["embedSearch"] = self._embed_search_enabled
+                b200_status["advisory"] = _advisory_enabled() and b200_enabled
+                b200_status["embedModel"] = self._embed_model
             return tool_result(
                 {
                     "agentId": self._agent_id,
@@ -253,6 +359,11 @@ class BrainMemoryProvider(MemoryProvider):
                     "seniority": _seniority_metrics(episodes, long_term),
                     "memoryDir": str(self._memory_dir),
                     "brainRoot": str(_resolve_brain_root() or ""),
+                    "embedSearchEnabled": self._embed_search_enabled,
+                    "advisoryEnabled": _advisory_enabled() and b200_enabled,
+                    "embedModel": self._embed_model,
+                    "b200Enabled": b200_enabled,
+                    "b200": b200_status,
                 }
             )
         if action == "search":
@@ -327,18 +438,97 @@ class BrainMemoryProvider(MemoryProvider):
         result = self._run_brain(events, top_k=top_k)
         candidates = result.get("longTermCandidates") or _fallback_candidates(events, top_k)
         existing_ids = {item.get("memoryId") for item in self._read_long_term()}
+
+        # ADVISORY FETCH (fail-open): judge only NEW candidates, one batched call.
+        # `advisory` stays {} on disabled/None/empty/failure -> today's promote-all.
+        advisory: Dict[str, Any] = {}
+        advisor_model = ""
+        client = self._b200_client() if _advisory_enabled() else None
+        if client and client.enabled:
+            pairs = [
+                (candidate, cid)
+                for candidate in candidates
+                if (cid := (candidate.get("memoryId") or candidate.get("id")))
+                and cid not in existing_ids
+            ]
+            if pairs:
+                advisor_model = getattr(client, "quality_model", "") or os.environ.get(
+                    "B200_QUALITY_MODEL", "Nemotron-Super-120B-NVFP4"
+                )
+                try:
+                    advisory = (
+                        client.consolidation_advisory(
+                            [
+                                {
+                                    "id": cid,
+                                    "text": _mask_secrets(
+                                        candidate.get("summary") or candidate.get("content") or ""
+                                    ),
+                                }
+                                for candidate, cid in pairs
+                            ]
+                        )
+                        or {}
+                    )
+                except Exception:  # pragma: no cover - client contract never raises
+                    advisory = {}
+
+        threshold = _advisory_threshold()
+
+        # PROMOTION-TIME EMBEDDING: batch-embed all new candidate texts ONCE.
+        # vectors_by_id stays empty on disabled/None/failure -> records omit 'embedding'.
+        vectors_by_id: Dict[str, List[float]] = {}
+        if self._embed_search_enabled and self._b200 and self._b200.enabled:
+            embed_pairs = [
+                (candidate, cid)
+                for candidate in candidates
+                if (cid := (candidate.get("memoryId") or candidate.get("id")))
+                and cid not in existing_ids
+            ]
+            if embed_pairs:
+                texts = [
+                    _mask_secrets(candidate.get("summary") or candidate.get("content") or "")
+                    for candidate, _cid in embed_pairs
+                ]
+                try:
+                    vecs = self._b200.embed(texts)
+                except Exception:  # pragma: no cover - client contract never raises
+                    vecs = None
+                if vecs and len(vecs) == len(embed_pairs):
+                    for (candidate, cid), vec in zip(embed_pairs, vecs):
+                        coerced = _coerce_vec(vec)
+                        if coerced is not None:
+                            vectors_by_id[cid] = vec
+
         promoted = []
+        gated_out = 0
         for candidate in candidates:
             memory_id = candidate.get("memoryId") or candidate.get("id")
             if not memory_id or memory_id in existing_ids:
                 continue
+            verdict = advisory.get(memory_id) if advisory else None
+            # GATING RULE: skip ONLY when advisory active, a verdict exists,
+            # durable is explicitly False, AND importance < threshold.
+            if (
+                advisory
+                and verdict is not None
+                and verdict.get("durable") is not True
+                and float(verdict.get("importance") or 0) < threshold
+            ):
+                gated_out += 1
+                continue
+            base_score = float(candidate.get("score") or candidate.get("signalScore") or 0)
+            if verdict is not None:
+                score = round(min(1.0, 0.5 * base_score + 0.5 * float(verdict.get("importance") or 0)), 4)
+            else:
+                score = base_score
             durable = {
                 "memoryId": memory_id,
                 "agentId": self._agent_id,
                 "category": _category_for_kind(str(candidate.get("kind") or "")),
                 "content": candidate.get("content") or "",
                 "summary": candidate.get("summary") or candidate.get("content") or "",
-                "score": float(candidate.get("score") or candidate.get("signalScore") or 0),
+                "score": score,
                 "rank": candidate.get("rank"),
                 "promotionReason": candidate.get("promotionReason") or "hermes-brain-provider",
                 "provenance": {
@@ -348,6 +538,15 @@ class BrainMemoryProvider(MemoryProvider):
                     "consolidatedAt": _utc_now(),
                 },
             }
+            if verdict is not None:
+                durable["importance"] = float(verdict.get("importance") or 0)
+                durable["rationale"] = verdict.get("rationale")
+                durable["advisorModel"] = advisor_model
+                durable["promotionReason"] = "b200-consolidation-advisory"
+            mem_vec = vectors_by_id.get(memory_id)
+            if mem_vec is not None:
+                durable["embedding"] = mem_vec
+                durable["embeddingModel"] = self._embed_model
             self._append_long_term(durable)
             existing_ids.add(memory_id)
             promoted.append(durable)
@@ -358,7 +557,29 @@ class BrainMemoryProvider(MemoryProvider):
             "promoted": len(promoted),
             "longTermCandidates": promoted,
             "brainRuntimeAuthorization": result.get("runtimeAuthorization"),
+            "advisory": {
+                "enabled": bool(advisory),
+                "judged": len(advisory),
+                "gatedOut": gated_out,
+            },
         }
+
+    def _b200_client(self) -> Optional["B200LiteLLMClient"]:
+        """Lazily construct and cache the b200 client (fail-open to None).
+
+        Reuses self._b200 if already built in initialize(); otherwise constructs
+        once via from_env(). A missing/broken client module or unset base url
+        yields None, which keeps _consolidate on the local-first path.
+        """
+        if self._b200 is not None:
+            return self._b200
+        try:
+            if B200LiteLLMClient is None:
+                return None
+            self._b200 = B200LiteLLMClient.from_env()
+        except Exception:  # pragma: no cover - defensive
+            self._b200 = None
+        return self._b200
 
     def _run_brain(self, events: List[Dict[str, Any]], *, top_k: int) -> Dict[str, Any]:
         brain_root = _resolve_brain_root()
@@ -428,8 +649,37 @@ class BrainMemoryProvider(MemoryProvider):
                     logger.debug("Skipping malformed Brain memory JSONL line")
         return records
 
+    def _embed_query(self, query: str) -> Optional[List[float]]:
+        """Embed a query string once (cached) for semantic recall. Never raises.
+
+        Returns None when embed-search is disabled, the query is empty, or the
+        client returned None -> the caller then degrades to pure-lexical scoring.
+        """
+        if not self._embed_search_enabled or self._b200 is None:
+            return None
+        if not query or not query.strip():
+            return None
+        if query in self._query_vec_cache:
+            return self._query_vec_cache[query]
+        try:
+            vecs = self._b200.embed([_mask_secrets(query)])
+        except Exception:  # pragma: no cover - client contract never raises
+            vecs = None
+        vec = _coerce_vec(vecs[0]) if vecs else None
+        # Bound the per-process cache (~256 entries), evicting the oldest.
+        if len(self._query_vec_cache) >= 256:
+            try:
+                oldest = next(iter(self._query_vec_cache))
+                del self._query_vec_cache[oldest]
+            except StopIteration:  # pragma: no cover - defensive
+                pass
+        self._query_vec_cache[query] = vec
+        return vec
+
     def _search_long_term(self, query: str, *, limit: int = 5) -> List[Dict[str, Any]]:
         query_tokens = _tokens(query)
+        query_vec = self._embed_query(query) if self._embed_search_enabled else None
+        sem_weight = _sem_weight()
         matches = []
         for item in self._read_long_term():
             haystack = f"{item.get('summary', '')} {item.get('content', '')}"
@@ -438,7 +688,14 @@ class BrainMemoryProvider(MemoryProvider):
                 lexical = 0.0
             else:
                 lexical = len(query_tokens & item_tokens) / max(len(query_tokens), 1)
-            score = round(min(1.0, lexical * 0.7 + float(item.get("score") or 0) * 0.3), 4)
+            lexical_blend = round(min(1.0, lexical * 0.7 + float(item.get("score") or 0) * 0.3), 4)
+            # Semantic channel ADDS recall: lexical stays the floor, never demoted.
+            if query_vec is not None:
+                mem_vec = _coerce_vec(item.get("embedding"))
+                sem = max(0.0, _cosine(query_vec, mem_vec)) if mem_vec is not None else 0.0
+                score = round(min(1.0, max(lexical_blend, sem_weight * sem)), 4)
+            else:
+                score = lexical_blend
             if score <= 0 and query_tokens:
                 continue
             matches.append({**item, "score": score})
@@ -581,6 +838,27 @@ def _fallback_candidates(events: List[Dict[str, Any]], top_k: int) -> List[Dict[
             }
         )
     return candidates
+
+
+def _advisory_enabled() -> bool:
+    """Second cheap guard for the advisory feature (client==None already disables)."""
+    return os.environ.get("B200_MEMORY_ADVISORY", "1") not in ("0", "false", "no", "off", "")
+
+
+def _advisory_threshold() -> float:
+    """Importance floor for advisory promotion gate; defaults to 0.5 on any parse error."""
+    try:
+        return float(os.environ.get("B200_ADVISORY_PROMOTE_THRESHOLD", "0.5") or 0.5)
+    except (TypeError, ValueError):
+        return 0.5
+
+
+def _sem_weight() -> float:
+    """Semantic blend weight (< 1 keeps strong lexical matches above merely-related ones)."""
+    try:
+        return float(os.environ.get("B200_MEMORY_SEM_WEIGHT", "0.65") or 0.65)
+    except (TypeError, ValueError):
+        return 0.65
 
 
 def _resolve_brain_root() -> Path | None:
