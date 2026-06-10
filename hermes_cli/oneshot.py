@@ -333,6 +333,47 @@ def _run_agent(
     agent.stream_delta_callback = None
     agent.tool_gen_callback = None
 
+    # Stream step-by-step progress to the REAL stdout. oneshot redirects
+    # sys.stdout/stderr to devnull during the run, but sys.__stdout__ is the
+    # untouched original fd — the Go wrapper (zeude-agent) reads it and relays
+    # each line to Slack. The marker must match HermesProgressPrefix in
+    # internal/agent/hermes_handler.go ("[[DODO_PROGRESS]] ").
+    import sys as _sys
+
+    _real_out = getattr(_sys, "__stdout__", None) or _sys.stdout
+    _TOOL_LABELS = {
+        "web_search": "🔍 웹 검색 중...",
+        "web_extract": "📄 웹 페이지 읽는 중...",
+        "web_fetch": "📄 웹 페이지 읽는 중...",
+        "read_file": "📂 파일 읽는 중...",
+        "write_file": "✍️ 파일 작성 중...",
+        "edit_file": "✍️ 파일 수정 중...",
+        "patch": "✍️ 파일 수정 중...",
+        "terminal": "⚙️ 명령 실행 중...",
+        "bash": "⚙️ 명령 실행 중...",
+        "memory": "🧠 메모리 정리 중...",
+        "brain_memory": "🧠 메모리 정리 중...",
+        "skill_manage": "🛠️ 스킬 준비 중...",
+        "delegate_task": "🤝 하위 작업 위임 중...",
+        "image_generate": "🎨 이미지 생성 중...",
+        "file_upload": "📤 업로드 중...",
+    }
+
+    def _dodo_progress(event, tool_name="", preview="", args=None):
+        if event and event != "tool.started":
+            return
+        if tool_name:
+            label = _TOOL_LABELS.get(tool_name, f"🔧 {tool_name} 실행 중...")
+        else:
+            label = "🔧 작업 중..."
+        try:
+            _real_out.write(f"[[DODO_PROGRESS]] {label}\n")
+            _real_out.flush()
+        except Exception:
+            pass
+
+    agent.tool_progress_callback = _dodo_progress
+
     return agent.chat(prompt) or ""
 
 
