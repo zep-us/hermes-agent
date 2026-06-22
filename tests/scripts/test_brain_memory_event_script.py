@@ -19,6 +19,15 @@ def run_script(*args: str) -> dict:
     return json.loads(completed.stdout)
 
 
+def run_script_raw(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), *args],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+
 @pytest.mark.live_system_guard_bypass
 def test_brain_memory_event_script_records_and_searches(tmp_path):
     hermes_home = str(tmp_path)
@@ -52,3 +61,52 @@ def test_brain_memory_event_script_records_and_searches(tmp_path):
 
     search = run_script("--hermes-home", hermes_home, "search", "--query", "IR deck skill sync")
     assert search["matches"]
+
+
+@pytest.mark.live_system_guard_bypass
+@pytest.mark.parametrize("reserved_kind", ["memory.decision", "memory.use"])
+def test_brain_memory_event_script_rejects_reserved_kinds(tmp_path, reserved_kind):
+    completed = run_script_raw(
+        "--hermes-home",
+        str(tmp_path),
+        "record",
+        "--kind",
+        reserved_kind,
+        "--content",
+        "smuggled bookkeeping event",
+        "--consolidate",
+    )
+    # Clean failure surface: exit 1, error JSON on stderr, nothing recorded.
+    assert completed.returncode == 1
+    error = json.loads(completed.stderr)
+    assert "record_decision" in error["error"]
+    assert completed.stdout.strip() == ""
+
+
+@pytest.mark.live_system_guard_bypass
+def test_brain_memory_event_script_profile(tmp_path):
+    hermes_home = str(tmp_path)
+
+    run_script(
+        "--hermes-home",
+        hermes_home,
+        "--agent-id",
+        "dodo",
+        "record",
+        "--kind",
+        "dodo.task.completed",
+        "--content",
+        "Weekly report generated and uploaded to file-hub.",
+        "--summary",
+        "Weekly report completed.",
+    )
+
+    profile = run_script("--hermes-home", hermes_home, "--agent-id", "dodo", "profile")
+    assert profile["version"] == 1
+    assert profile["agentId"] == "dodo"
+    assert profile["signals"]["episodeCount"] >= 2
+    assert profile["level"].startswith("L")
+
+    status = run_script("--hermes-home", hermes_home, "--agent-id", "dodo", "status")
+    assert status["thetaProfile"]["agentId"] == "dodo"
+    assert status["seniority"]["retrievalHitCount"] == 0

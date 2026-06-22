@@ -31,7 +31,11 @@ def build_parser() -> argparse.ArgumentParser:
     subcommands = parser.add_subparsers(dest="command", required=True)
 
     record = subcommands.add_parser("record", help="Record one episodic event.")
-    record.add_argument("--kind", required=True, help="Event kind, e.g. file_hub.upload.")
+    record.add_argument(
+        "--kind",
+        required=True,
+        help="Event kind, e.g. file_hub.upload. Reserved bookkeeping kinds (memory.decision, memory.use) are rejected.",
+    )
     record.add_argument("--content", required=True, help="Event content.")
     record.add_argument("--summary", default="", help="Optional event summary.")
     record.add_argument("--consolidate", action="store_true", help="Run idle consolidation after recording.")
@@ -45,6 +49,8 @@ def build_parser() -> argparse.ArgumentParser:
     consolidate.add_argument("--limit", type=int, default=5)
 
     subcommands.add_parser("status", help="Print Brain memory status.")
+
+    subcommands.add_parser("profile", help="Print the persisted theta profile.")
     return parser
 
 
@@ -76,6 +82,12 @@ def main(argv: list[str] | None = None) -> int:
                 },
             )
         )
+        if result.get("error"):
+            # Surface tool errors (e.g. reserved bookkeeping kinds such as
+            # memory.decision/memory.use) cleanly: stderr + exit 1, and do not
+            # run consolidation on an event that was never recorded.
+            print(json.dumps(result, ensure_ascii=False), file=sys.stderr)
+            return 1
         if args.consolidate:
             result["consolidation"] = json.loads(
                 provider.handle_tool_call(
@@ -101,6 +113,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "status":
         print(provider.handle_tool_call("brain_memory", {"action": "status"}))
+        return 0
+
+    if args.command == "profile":
+        print(provider.handle_tool_call("brain_memory", {"action": "profile"}))
         return 0
 
     return 2

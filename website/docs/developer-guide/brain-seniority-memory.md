@@ -147,6 +147,14 @@ The task completed with evidence.
 This follows `~/zep/brain/docs/agent-life-log-memory-boundary.md`: retrieval is
 not enough; Brain must explain how memory changed work.
 
+These semantics are honest by construction: prefetch hits are recorded as
+`memory.use` episodes and count only toward `retrievalHitCount`, while
+`memory_use_decision_count` counts only explicit `memory.decision` episodes
+written through the `record_decision` tool action. The full signal, phase, and
+ladder spec lives in `docs/brain-theta-profile.md`, implemented by the
+persisted theta profile (`brain_theta_profile` SQLite table plus
+`$HERMES_HOME/brain/theta-profile.json`).
+
 ## Slack / Zeude / File Hub Integration
 
 For the current AX flow:
@@ -193,6 +201,8 @@ Useful tool calls:
 {"action": "search", "query": "Slack file-hub IR deck", "limit": 5}
 {"action": "consolidate", "limit": 5}
 {"action": "record_event", "kind": "file_hub.upload", "content": "Uploaded IR deck to http://127.0.0.1:3100/view/deck.html"}
+{"action": "record_decision", "memory_id": "mem-abc123", "description": "Recalled 3100 upload procedure; chose file-hub upload over inline reply."}
+{"action": "profile"}
 ```
 
 The provider is local-first and safe to run without a Brain service. If
@@ -200,7 +210,8 @@ The provider is local-first and safe to run without a Brain service. If
 hippocampus path. If not, it keeps episodes and falls back to deterministic
 signal-score promotion so no life-log is lost.
 
-`status` returns a seniority summary:
+`status` returns a seniority summary (plus the full profile under a
+`thetaProfile` key):
 
 ```json
 {
@@ -209,7 +220,9 @@ signal-score promotion so no life-log is lost.
   "longTermCount": 8,
   "procedureCount": 2,
   "artifactCount": 3,
-  "memoryUseDecisionCount": 1
+  "repeatSuccessCount": 1,
+  "memoryUseDecisionCount": 1,
+  "retrievalHitCount": 9
 }
 ```
 
@@ -303,11 +316,17 @@ are running locally.
 ## Next Engineering Steps
 
 1. Replace JSONL long-term storage with the strict Brain long-term persistence
-   schema once the default SQLite adapter is ready.
-2. Add explicit `memory_use_decision` writes when recalled memory changes a
-   Hermes plan, verification checklist, tool choice, or Zeude skill selection.
-3. Mirror long-term memory into a graph/search index as a derived view. SQL or
-   JSONL remains canonical; graph state is never the authority.
+   schema once the default SQLite adapter is ready. Strict staged promotion
+   thresholds are already available behind `BRAIN_STRICT_PROMOTION=1`
+   (Python port of `~/zep/brain/docs/consolidation-promotion-policy.md`;
+   default off keeps promote-all).
+2. DONE — explicit `memory.decision` writes exist via the `record_decision`
+   tool action, and the theta profile (`docs/brain-theta-profile.md`) computes
+   the honest ladder, phase balance, task families, and `repeatSuccessCount`.
+3. DONE — consolidation mirrors Brain graph edges into the derived
+   `brain_graph_edges` SQLite table; `BRAIN_GRAPH_SEARCH=1` adds additive
+   1-hop neighbor expansion to search. SQL/JSONL remains canonical; graph
+   state is never the authority.
 4. Add sandbox event hooks for file-hub uploads and Zeude skill sync so those
    events become first-class episodes instead of inferred conversation text.
 5. Add a seniority dashboard in Zeude using the metrics above.

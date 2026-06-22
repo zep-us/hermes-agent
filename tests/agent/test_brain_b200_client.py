@@ -459,6 +459,24 @@ def test_advisory_none_promotes_all_like_today(monkeypatch, tmp_path):
         assert record["promotionReason"] != "b200-consolidation-advisory"
 
 
+def test_advisory_require_verdict_skips_when_advisory_none(monkeypatch, tmp_path):
+    """B200_ADVISORY_REQUIRE=1 is an opt-in benchmark guard: if the advisory
+    call fails, do not silently dump every candidate into long-term memory."""
+    _enable_b200(monkeypatch, embed="0", advisory="1")
+    monkeypatch.setenv("B200_ADVISORY_REQUIRE", "1")
+    provider = _provider(tmp_path)
+    provider._b200 = _StubB200Client(advisory_fn=lambda memories: None)
+
+    provider.sync_turn("alpha beta", "gamma delta", session_id="session-b200")
+    payload = json.loads(provider.handle_tool_call("brain_memory", {"action": "consolidate"}))
+
+    assert payload["promoted"] == 0
+    assert payload["longTermCandidates"] == []
+    assert payload["advisory"]["enabled"] is True
+    assert payload["advisory"]["judged"] == 0
+    assert payload["advisory"]["gatedOut"] >= 1
+
+
 def test_advisory_partial_coverage_promotes_uncovered_ids(monkeypatch, tmp_path):
     """If the analyst drops a row (coverage gap), that candidate is promoted
     unchanged rather than silently lost (fail-open per-id)."""
@@ -491,6 +509,38 @@ def test_advisory_partial_coverage_promotes_uncovered_ids(monkeypatch, tmp_path)
     assert len(enriched) == 1
     assert bare  # uncovered ids promoted without advisory enrichment
     assert payload["promoted"] == len(enriched) + len(bare)
+
+
+def test_advisory_require_verdict_gates_uncovered_ids(monkeypatch, tmp_path):
+    """With B200_ADVISORY_REQUIRE=1, partial advisory coverage is not enough:
+    uncovered candidate ids are gated instead of promoted bare."""
+    _enable_b200(monkeypatch, embed="0", advisory="1")
+    monkeypatch.setenv("B200_ADVISORY_REQUIRE", "1")
+
+    def advisory_fn(memories):
+        first = memories[0]["id"]
+        return {first: {"importance": 0.95, "durable": True, "rationale": "covered"}}
+
+    provider = _provider(tmp_path)
+    provider._b200 = _StubB200Client(advisory_fn=advisory_fn)
+
+    provider.handle_tool_call(
+        "brain_memory", {"action": "record_event", "kind": "a", "content": "first memory content"}
+    )
+    provider.handle_tool_call(
+        "brain_memory", {"action": "record_event", "kind": "b", "content": "second memory content"}
+    )
+    payload = json.loads(
+        provider.handle_tool_call("brain_memory", {"action": "consolidate", "limit": 10})
+    )
+
+    assert payload["advisory"]["enabled"] is True
+    assert payload["advisory"]["judged"] == 1
+    assert payload["advisory"]["gatedOut"] >= 1
+    assert payload["promoted"] == 1
+    assert len(payload["longTermCandidates"]) == 1
+    assert payload["longTermCandidates"][0]["rationale"] == "covered"
+    assert payload["longTermCandidates"][0]["promotionReason"] == "b200-consolidation-advisory"
 
 
 def test_advisory_kill_switch_disables_judgment(monkeypatch, tmp_path):
@@ -566,6 +616,212 @@ def test_client_embed_and_advisory_return_none_on_empty_input(monkeypatch):
     # No wasted HTTP call for empty inputs.
     assert client.embed([]) is None
     assert client.consolidation_advisory([]) is None
+
+
+def test_advisory_default_profile_keeps_technical_prompt(monkeypatch):
+    """Default advisory semantics stay byte-for-byte technical/consolidation
+    oriented; life-log behavior is opt-in so production memory policy does not
+    change under existing env."""
+    monkeypatch.delenv("B200_ADVISORY_PROFILE", raising=False)
+    monkeypatch.setenv("B200_LITELLM_BASE_URL", "http://127.0.0.1:48080/v1")
+    monkeypatch.setenv("B200_MEMORY_ADVISORY", "1")
+    client = B200LiteLLMClient.from_env()
+    assert client is not None
+
+    captured = {}
+
+    def fake_post(self, path, body, timeout):
+        captured["body"] = body
+        captured["system"] = body["messages"][0]["content"]
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": (
+                            '{"results":[{"id":"m1","importance":0.8,'
+                            '"durable":true,"rationale":"technical rule"}]}'
+                        )
+                    }
+                }
+            ]
+        }
+
+    monkeypatch.setattr(B200LiteLLMClient, "_post_json", fake_post)
+    assert client.consolidation_advisory([{"id": "m1", "text": "Fail closed."}])
+
+    assert "reusable design principle" in captured["system"]
+    assert "disposable work residue" in captured["system"]
+    assert "life-log" not in captured["system"].lower()
+    assert captured["body"]["max_tokens"] == 4096
+    assert "chat_template_kwargs" not in captured["body"]
+
+
+def test_advisory_lifelog_profile_uses_user_fact_prompt(monkeypatch):
+    """LongMemEval-style life facts need a different retention contract than
+    technical design-rule memory, without dropping the 0.5 advisory threshold."""
+    monkeypatch.setenv("B200_ADVISORY_PROFILE", "lifelog")
+    monkeypatch.setenv("B200_LITELLM_BASE_URL", "http://127.0.0.1:48080/v1")
+    monkeypatch.setenv("B200_MEMORY_ADVISORY", "1")
+    client = B200LiteLLMClient.from_env()
+    assert client is not None
+
+    captured = {}
+
+    def fake_post(self, path, body, timeout):
+        captured["system"] = body["messages"][0]["content"]
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": (
+                            '{"results":[{"id":"m1","importance":0.9,'
+                            '"durable":true,"rationale":"specific user fact"}]}'
+                        )
+                    }
+                }
+            ]
+        }
+
+    monkeypatch.setattr(B200LiteLLMClient, "_post_json", fake_post)
+    advisory = client.consolidation_advisory(
+        [{"id": "m1", "text": "The user bought a blue suitcase in March."}]
+    )
+
+    assert advisory["m1"]["importance"] == pytest.approx(0.9)
+    assert "life-log memory-consolidation analyst" in captured["system"]
+    assert "purchases" in captured["system"]
+    assert "what/where/when/who/which/how many/how much" in captured["system"]
+    assert "durable user-specific fact" in captured["system"]
+
+
+def test_advisory_longmemeval_profile_uses_factual_recall_prompt(monkeypatch):
+    """LongMemEval needs narrow conversation facts, including errands/returns
+    and assistant confirmations, not only broad profile facts."""
+    monkeypatch.setenv("B200_ADVISORY_PROFILE", "longmemeval")
+    monkeypatch.setenv("B200_LITELLM_BASE_URL", "http://127.0.0.1:48080/v1")
+    monkeypatch.setenv("B200_MEMORY_ADVISORY", "1")
+    client = B200LiteLLMClient.from_env()
+    assert client is not None
+
+    captured = {}
+
+    def fake_post(self, path, body, timeout):
+        captured["system"] = body["messages"][0]["content"]
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": (
+                            '{"results":[{"id":"m1","importance":0.86,'
+                            '"durable":true,"rationale":"specific return item"}]}'
+                        )
+                    }
+                }
+            ]
+        }
+
+    monkeypatch.setattr(B200LiteLLMClient, "_post_json", fake_post)
+    advisory = client.consolidation_advisory(
+        [{"id": "m1", "text": "I need to return boots to Zara."}]
+    )
+
+    assert advisory["m1"]["importance"] == pytest.approx(0.86)
+    assert "factual-recall memory-consolidation analyst" in captured["system"]
+    assert "exchanged, returned, picked up" in captured["system"]
+    assert "Assistant replies are durable" in captured["system"]
+
+
+def test_advisory_batches_large_candidate_sets(monkeypatch):
+    """Nemotron can spend completion tokens on analysis before JSON, so the
+    client splits advisory candidates into bounded batches and merges results."""
+    monkeypatch.setenv("B200_ADVISORY_BATCH_SIZE", "2")
+    monkeypatch.setenv("B200_LITELLM_BASE_URL", "http://127.0.0.1:48080/v1")
+    monkeypatch.setenv("B200_MEMORY_ADVISORY", "1")
+    client = B200LiteLLMClient.from_env()
+    assert client is not None
+
+    seen_batches = []
+
+    def fake_post(self, path, body, timeout):
+        payload = json.loads(body["messages"][1]["content"])
+        ids = [item["id"] for item in payload["memories"]]
+        seen_batches.append(ids)
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "results": [
+                                    {
+                                        "id": item_id,
+                                        "importance": 0.7,
+                                        "durable": True,
+                                        "rationale": "batched",
+                                    }
+                                    for item_id in ids
+                                ]
+                            }
+                        )
+                    }
+                }
+            ]
+        }
+
+    monkeypatch.setattr(B200LiteLLMClient, "_post_json", fake_post)
+    advisory = client.consolidation_advisory(
+        [{"id": f"m{i}", "text": f"text {i}"} for i in range(5)]
+    )
+
+    assert seen_batches == [["m0", "m1"], ["m2", "m3"], ["m4"]]
+    assert set(advisory) == {"m0", "m1", "m2", "m3", "m4"}
+    assert all(item["rationale"] == "batched" for item in advisory.values())
+
+
+def test_advisory_retries_batch_after_parse_failure(monkeypatch):
+    """A transient malformed/empty model response should not drop the whole
+    advisory batch when the retry succeeds."""
+    monkeypatch.setenv("B200_ADVISORY_MAX_RETRIES", "1")
+    monkeypatch.setenv("B200_LITELLM_BASE_URL", "http://127.0.0.1:48080/v1")
+    monkeypatch.setenv("B200_MEMORY_ADVISORY", "1")
+    client = B200LiteLLMClient.from_env()
+    assert client is not None
+
+    calls = {"count": 0}
+
+    def fake_post(self, path, body, timeout):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return {"choices": [{"message": {"content": "not json"}}]}
+        payload = json.loads(body["messages"][1]["content"])
+        ids = [item["id"] for item in payload["memories"]]
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "results": [
+                                    {
+                                        "id": item_id,
+                                        "importance": 0.8,
+                                        "durable": True,
+                                        "rationale": "retried",
+                                    }
+                                    for item_id in ids
+                                ]
+                            }
+                        )
+                    }
+                }
+            ]
+        }
+
+    monkeypatch.setattr(B200LiteLLMClient, "_post_json", fake_post)
+    advisory = client.consolidation_advisory([{"id": "m1", "text": "text"}])
+
+    assert calls["count"] == 2
+    assert advisory["m1"]["rationale"] == "retried"
 
 
 def test_advisory_reshapes_bench_results_into_keyed_dict(monkeypatch):

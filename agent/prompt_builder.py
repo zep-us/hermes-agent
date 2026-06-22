@@ -178,7 +178,10 @@ MEMORY_GUIDANCE = (
     "'Project uses pytest with xdist' ✓ — 'Run tests with pytest -n 4' ✗. "
     "Imperative phrasing gets re-read as a directive in later sessions and can "
     "cause repeated work or override the user's current request. Procedures and "
-    "workflows belong in skills, not memory."
+    "workflows belong in skills, not memory.\n"
+    "If the brain_memory tool is available: when a recalled memory actually changes "
+    "your plan, tool choice, or verification steps, record it with "
+    "brain_memory(action='record_decision') stating the memory id and how it changed the work."
 )
 
 SESSION_SEARCH_GUIDANCE = (

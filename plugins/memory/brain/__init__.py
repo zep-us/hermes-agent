@@ -31,6 +31,14 @@ try:  # Import-layer fail-open: a missing/broken client cannot break the provide
 except Exception:  # pragma: no cover - defensive
     B200LiteLLMClient = None  # type: ignore[assignment]
 
+from .theta_profile import (
+    DECISION_KIND,
+    RETRIEVAL_KIND,
+    compute_level as theta_level,
+    compute_signals as theta_signals,
+    compute_theta_profile,
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -38,24 +46,31 @@ BRAIN_MEMORY_SCHEMA = {
     "name": "brain_memory",
     "description": (
         "Inspect or operate Hermes seniority memory. Actions: status, search, "
-        "consolidate, record_event. Use search before relying on old "
-        "experience; use consolidate only when the agent is idle or a session "
-        "is ending."
+        "consolidate, record_event, record_decision, profile. Use search before "
+        "relying on old experience; use consolidate only when the agent is idle "
+        "or a session is ending. When a recalled memory actually changes your "
+        "plan, tool choice, or verification, record it with record_decision."
     ),
     "parameters": {
         "type": "object",
         "properties": {
-            "action": {"type": "string", "enum": ["status", "search", "consolidate", "record_event"]},
+            "action": {"type": "string", "enum": ["status", "search", "consolidate", "record_event", "record_decision", "profile"]},
             "query": {"type": "string", "description": "Search query for long-term memory."},
-            "kind": {"type": "string", "description": "Event kind for record_event, such as file_hub.upload or zeude.skill_sync."},
+            "kind": {"type": "string", "description": "Event kind for record_event, such as file_hub.upload or zeude.skill_sync. The bookkeeping kinds memory.decision and memory.use are reserved and rejected — use record_decision instead."},
             "content": {"type": "string", "description": "Event content for record_event."},
             "summary": {"type": "string", "description": "Optional event summary for record_event."},
+            "memory_id": {"type": "string", "description": "Optional recalled memory id, stored as metadata for record_decision."},
+            "description": {"type": "string", "description": "Required for record_decision: how the recalled memory changed the plan, tool choice, or verification."},
             "limit": {"type": "integer", "description": "Maximum results, default 5."},
         },
         "required": ["action"],
     },
 }
 
+
+# Bookkeeping kinds the provider itself writes (prefetch -> memory.use,
+# record_decision -> memory.decision). record_event must not mint them.
+_RESERVED_EVENT_KINDS = {DECISION_KIND, RETRIEVAL_KIND}
 
 TOKEN_RE = re.compile(r"[a-z0-9_:/.-]+", re.IGNORECASE)
 STOPWORDS = {
@@ -264,15 +279,24 @@ class BrainMemoryProvider(MemoryProvider):
             lines.append(f"- ({score:.3f}) {content}")
         return "\n".join(lines)
 
-    def sync_turn(self, user_content: str, assistant_content: str, *, session_id: str = "") -> None:
+    def sync_turn(
+        self,
+        user_content: str,
+        assistant_content: str,
+        *,
+        session_id: str = "",
+        metadata: Dict[str, Any] | None = None,
+    ) -> None:
         self._turn_index += 1
         active_session_id = session_id or self._session_id
+        turn_metadata = {"sessionId": active_session_id, "turnIndex": self._turn_index}
+        turn_metadata.update(metadata or {})
         user_id = self._append_episode(
             kind="conversation.user",
             content=user_content,
             summary=_summarize(user_content, "User turn"),
             signals={"taskRelevance": 0.7, "recency": 1.0},
-            metadata={"sessionId": active_session_id, "turnIndex": self._turn_index},
+            metadata=turn_metadata,
         )
         self._append_episode(
             kind="conversation.assistant",
@@ -280,7 +304,7 @@ class BrainMemoryProvider(MemoryProvider):
             summary=_summarize(assistant_content, "Assistant turn"),
             references=[user_id],
             signals={"taskRelevance": 0.55, "recency": 1.0},
-            metadata={"sessionId": active_session_id, "turnIndex": self._turn_index},
+            metadata=turn_metadata,
         )
 
     def on_session_end(self, messages: List[Dict[str, Any]]) -> None:
@@ -357,6 +381,7 @@ class BrainMemoryProvider(MemoryProvider):
                     "episodeCount": len(episodes),
                     "longTermCount": len(long_term),
                     "seniority": _seniority_metrics(episodes, long_term),
+                    "thetaProfile": self._refresh_theta_profile(episodes, long_term),
                     "memoryDir": str(self._memory_dir),
                     "brainRoot": str(_resolve_brain_root() or ""),
                     "embedSearchEnabled": self._embed_search_enabled,
@@ -366,6 +391,11 @@ class BrainMemoryProvider(MemoryProvider):
                     "b200": b200_status,
                 }
             )
+        if action == "profile":
+            profile = self._refresh_theta_profile()
+            if profile is None:
+                return tool_error("theta profile unavailable")
+            return tool_result(profile)
         if action == "search":
             return tool_result(
                 {
@@ -382,12 +412,49 @@ class BrainMemoryProvider(MemoryProvider):
             content = str(args.get("content") or "")
             if not content.strip():
                 return tool_error("record_event requires content")
+            kind = str(args.get("kind") or "external.event").strip() or "external.event"
+            if kind in _RESERVED_EVENT_KINDS:
+                # Honesty gate: memory.decision mints L3 and memory.use feeds
+                # retrievalHitCount — neither may be written via record_event.
+                return tool_error(
+                    f"record_event rejects reserved bookkeeping kind '{kind}'; "
+                    "use action='record_decision' to record a memory-use decision"
+                )
             memory_id = self._append_episode(
-                kind=str(args.get("kind") or "external.event"),
+                kind=kind,
                 content=content,
                 summary=str(args.get("summary") or _summarize(content, "External event")),
                 signals={"externalEvidence": 0.75, "taskRelevance": 0.65},
                 metadata={"source": "brain_memory.tool"},
+            )
+            return tool_result({"recorded": True, "memoryId": memory_id})
+        if action == "record_decision":
+            # The honest L3 gate: the agent states HOW a recalled memory changed
+            # the plan/tool choice/verification. Prefetch hits never count, and
+            # an id alone is not a decision — the description is always required.
+            description = str(args.get("description") or "").strip()
+            recalled_id = str(args.get("memory_id") or "").strip()
+            if not description:
+                return tool_error(
+                    "record_decision requires a non-empty description of how the "
+                    "recalled memory changed the plan, tool choice, or verification"
+                )
+            content = description
+            metadata: Dict[str, Any] = {"source": "brain_memory.tool"}
+            if recalled_id:
+                metadata["recalledMemoryId"] = recalled_id
+                if not any(
+                    str(item.get("memoryId") or "") == recalled_id
+                    for item in self._read_long_term()
+                ):
+                    metadata["recalledMemoryFound"] = False
+            memory_id = self._append_episode(
+                kind=DECISION_KIND,
+                content=content,
+                summary=_summarize(content, "Memory-use decision"),
+                references=[recalled_id] if recalled_id else [],
+                signals={"memoryUseDecision": 1.0, "taskRelevance": 0.7},
+                metadata=metadata,
             )
             return tool_result({"recorded": True, "memoryId": memory_id})
         return tool_error(f"Unsupported Brain memory action: {action}")
@@ -436,6 +503,10 @@ class BrainMemoryProvider(MemoryProvider):
             return {"status": "empty", "promoted": 0}
 
         result = self._run_brain(events, top_k=top_k)
+        # Derived graph mirror (never authoritative): persist Brain's
+        # event-reference/session-continuity/shared-concept edges on every
+        # consolidation; the fallback path simply has no graph to mirror.
+        self._persist_graph_edges(result.get("graph"))
         candidates = result.get("longTermCandidates") or _fallback_candidates(events, top_k)
         existing_ids = {item.get("memoryId") for item in self._read_long_term()}
 
@@ -443,6 +514,7 @@ class BrainMemoryProvider(MemoryProvider):
         # `advisory` stays {} on disabled/None/empty/failure -> today's promote-all.
         advisory: Dict[str, Any] = {}
         advisor_model = ""
+        advisory_required_ids: set[str] = set()
         client = self._b200_client() if _advisory_enabled() else None
         if client and client.enabled:
             pairs = [
@@ -451,6 +523,8 @@ class BrainMemoryProvider(MemoryProvider):
                 if (cid := (candidate.get("memoryId") or candidate.get("id")))
                 and cid not in existing_ids
             ]
+            if _advisory_required():
+                advisory_required_ids = {cid for _candidate, cid in pairs}
             if pairs:
                 advisor_model = getattr(client, "quality_model", "") or os.environ.get(
                     "B200_QUALITY_MODEL", "Nemotron-Super-120B-NVFP4"
@@ -500,13 +574,18 @@ class BrainMemoryProvider(MemoryProvider):
                         if coerced is not None:
                             vectors_by_id[cid] = vec
 
+        strict_enabled = _strict_promotion_enabled()
         promoted = []
         gated_out = 0
+        strict_gated_out = 0
         for candidate in candidates:
             memory_id = candidate.get("memoryId") or candidate.get("id")
             if not memory_id or memory_id in existing_ids:
                 continue
             verdict = advisory.get(memory_id) if advisory else None
+            if memory_id in advisory_required_ids and verdict is None:
+                gated_out += 1
+                continue
             # GATING RULE: skip ONLY when advisory active, a verdict exists,
             # durable is explicitly False, AND importance < threshold.
             if (
@@ -517,6 +596,14 @@ class BrainMemoryProvider(MemoryProvider):
             ):
                 gated_out += 1
                 continue
+            # STRICT PROMOTION (BRAIN_STRICT_PROMOTION=1, default off): apply
+            # the Brain library's staged thresholds; promote-all otherwise.
+            strict_eval: Optional[Dict[str, float]] = None
+            if strict_enabled:
+                strict_pass, strict_eval = _strict_promotion_gate(candidate, verdict)
+                if not strict_pass:
+                    strict_gated_out += 1
+                    continue
             base_score = float(candidate.get("score") or candidate.get("signalScore") or 0)
             if verdict is not None:
                 score = round(min(1.0, 0.5 * base_score + 0.5 * float(verdict.get("importance") or 0)), 4)
@@ -543,6 +630,8 @@ class BrainMemoryProvider(MemoryProvider):
                 durable["rationale"] = verdict.get("rationale")
                 durable["advisorModel"] = advisor_model
                 durable["promotionReason"] = "b200-consolidation-advisory"
+            if strict_eval is not None:
+                durable["strictPromotion"] = strict_eval
             mem_vec = vectors_by_id.get(memory_id)
             if mem_vec is not None:
                 durable["embedding"] = mem_vec
@@ -550,6 +639,7 @@ class BrainMemoryProvider(MemoryProvider):
             self._append_long_term(durable)
             existing_ids.add(memory_id)
             promoted.append(durable)
+        self._refresh_theta_profile()
         return {
             "status": result.get("status") or "completed",
             "agentId": self._agent_id,
@@ -558,9 +648,13 @@ class BrainMemoryProvider(MemoryProvider):
             "longTermCandidates": promoted,
             "brainRuntimeAuthorization": result.get("runtimeAuthorization"),
             "advisory": {
-                "enabled": bool(advisory),
+                "enabled": bool(advisory) or bool(advisory_required_ids),
                 "judged": len(advisory),
                 "gatedOut": gated_out,
+            },
+            "strictPromotion": {
+                "enabled": strict_enabled,
+                "gatedOut": strict_gated_out,
             },
         }
 
@@ -644,9 +738,16 @@ class BrainMemoryProvider(MemoryProvider):
                 if not line:
                     continue
                 try:
-                    records.append(json.loads(line))
+                    record = json.loads(line)
                 except json.JSONDecodeError:
                     logger.debug("Skipping malformed Brain memory JSONL line")
+                    continue
+                # A valid-JSON non-dict line (corrupt episode) would crash
+                # _seniority_metrics/theta compute downstream — filter it here.
+                if isinstance(record, dict):
+                    records.append(record)
+                else:
+                    logger.debug("Skipping non-dict Brain memory JSONL record")
         return records
 
     def _embed_query(self, query: str) -> Optional[List[float]]:
@@ -700,7 +801,55 @@ class BrainMemoryProvider(MemoryProvider):
                 continue
             matches.append({**item, "score": score})
         matches.sort(key=lambda item: (-float(item.get("score") or 0), item.get("summary", "")))
-        return matches[: max(1, limit)]
+        top = matches[: max(1, limit)]
+        if _graph_search_enabled():
+            top = self._expand_with_graph_neighbors(top, limit=limit)
+        return top
+
+    def _expand_with_graph_neighbors(
+        self, matches: List[Dict[str, Any]], *, limit: int
+    ) -> List[Dict[str, Any]]:
+        """1-hop graph expansion (BRAIN_GRAPH_SEARCH=1): append long-term
+        neighbors of the base hits, scored parent_score * edge_weight * 0.3.
+
+        Additive-only — base matches are never reordered or dropped — and
+        capped at ``limit`` extra entries. Fail-open on any SQLite anomaly.
+        """
+        if not matches or self._db_path is None or not self._db_path.exists():
+            return matches
+        seen = {str(item.get("memoryId")) for item in matches if item.get("memoryId")}
+        by_id = {
+            str(item.get("memoryId")): item
+            for item in self._read_long_term()
+            if item.get("memoryId")
+        }
+        neighbors: List[Dict[str, Any]] = []
+        try:
+            with sqlite3.connect(self._db_path) as conn:
+                for match in matches:
+                    memory_id = str(match.get("memoryId") or "")
+                    if not memory_id:
+                        continue
+                    parent_score = float(match.get("score") or 0)
+                    rows = conn.execute(
+                        "SELECT dst_id, weight FROM brain_graph_edges WHERE src_id = ?",
+                        (memory_id,),
+                    ).fetchall()
+                    for dst_id, weight in rows:
+                        dst_id = str(dst_id)
+                        if dst_id in seen or dst_id not in by_id:
+                            continue
+                        score = round(min(1.0, parent_score * float(weight or 0) * 0.3), 4)
+                        if score <= 0:
+                            continue
+                        seen.add(dst_id)
+                        neighbors.append(
+                            {**by_id[dst_id], "score": score, "graphNeighborOf": memory_id}
+                        )
+        except Exception:  # pragma: no cover - derived view must never break search
+            return matches
+        neighbors.sort(key=lambda item: (-float(item.get("score") or 0), item.get("summary", "")))
+        return matches + neighbors[: max(1, limit)]
 
     def _init_db(self) -> None:
         if self._db_path is None:
@@ -732,6 +881,27 @@ class BrainMemoryProvider(MemoryProvider):
                   score REAL NOT NULL DEFAULT 0,
                   record_json TEXT NOT NULL,
                   consolidated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS brain_theta_profile (
+                  agent_id TEXT PRIMARY KEY,
+                  profile_json TEXT NOT NULL,
+                  updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS brain_graph_edges (
+                  src_id TEXT NOT NULL,
+                  dst_id TEXT NOT NULL,
+                  weight REAL NOT NULL DEFAULT 0,
+                  kind TEXT NOT NULL,
+                  created_at TEXT NOT NULL,
+                  PRIMARY KEY (src_id, dst_id, kind)
                 )
                 """
             )
@@ -788,6 +958,96 @@ class BrainMemoryProvider(MemoryProvider):
                 ),
             )
 
+    def _refresh_theta_profile(
+        self,
+        episodes: List[Dict[str, Any]] | None = None,
+        long_term: List[Dict[str, Any]] | None = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Recompute and persist the theta profile (fail-open, returns None on error).
+
+        Cheap full-scan recompute, same cost class as _seniority_metrics. Called
+        after _consolidate and on the status/profile tool actions.
+        """
+        try:
+            profile = compute_theta_profile(
+                self._agent_id,
+                episodes if episodes is not None else self._read_episodes(),
+                long_term if long_term is not None else self._read_long_term(),
+            )
+        except Exception:  # pragma: no cover - profile must never break callers
+            logger.debug("Theta profile computation failed")
+            return None
+        self._persist_theta_profile(profile)
+        return profile
+
+    def _persist_theta_profile(self, profile: Dict[str, Any]) -> None:
+        """Single SQLite row per agent plus a JSON mirror; both fail-open."""
+        if self._db_path is not None:
+            try:
+                with sqlite3.connect(self._db_path) as conn:
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO brain_theta_profile
+                          (agent_id, profile_json, updated_at)
+                        VALUES (?, ?, ?)
+                        """,
+                        (
+                            self._agent_id,
+                            json.dumps(profile, ensure_ascii=False, default=_json_default),
+                            str(profile.get("updatedAt") or _utc_now()),
+                        ),
+                    )
+            except Exception:  # pragma: no cover - persistence must never raise
+                logger.debug("Skipping theta profile SQLite write")
+        if self._memory_dir is not None:
+            try:
+                (self._memory_dir / "theta-profile.json").write_text(
+                    json.dumps(profile, ensure_ascii=False, default=_json_default) + "\n",
+                    encoding="utf-8",
+                )
+            except Exception:  # pragma: no cover - persistence must never raise
+                logger.debug("Skipping theta profile JSON mirror")
+
+    def _persist_graph_edges(self, graph: Any) -> None:
+        """Mirror Brain graph edges into SQLite as a derived view (fail-open)."""
+        if self._db_path is None or not isinstance(graph, dict):
+            return
+        edges = graph.get("edges")
+        if not isinstance(edges, list) or not edges:
+            return
+        created_at = _utc_now()
+        rows = []
+        for edge in edges:
+            if not isinstance(edge, dict):
+                continue
+            # Per-edge defensive coercion: the graph is a derived mirror, so a
+            # garbage edge (e.g. non-numeric weight) is skipped — it must never
+            # raise out of _consolidate and abort promotion.
+            try:
+                src_id = str(edge.get("from") or "")
+                dst_id = str(edge.get("to") or "")
+                weight = float(edge.get("weight") or 0)
+                relation = str(edge.get("relation") or "edge")
+            except (TypeError, ValueError):
+                continue
+            if not src_id or not dst_id or not math.isfinite(weight):
+                continue
+            rows.append((src_id, dst_id, weight, relation, created_at))
+        if not rows:
+            return
+        try:
+            with sqlite3.connect(self._db_path) as conn:
+                conn.executemany(
+                    """
+                    INSERT OR REPLACE INTO brain_graph_edges
+                      (src_id, dst_id, weight, kind, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    rows,
+                )
+        except Exception:  # pragma: no cover - derived view must never raise
+            logger.debug("Skipping Brain graph edge mirror")
+
     def _read_episodes(self) -> List[Dict[str, Any]]:
         sqlite_records = self._read_sqlite_records("brain_episodes", "observed_at")
         return sqlite_records if sqlite_records else self._read_jsonl(self._episode_path)
@@ -808,9 +1068,14 @@ class BrainMemoryProvider(MemoryProvider):
         records = []
         for (raw,) in rows:
             try:
-                records.append(json.loads(raw))
-            except json.JSONDecodeError:
+                record = json.loads(raw)
+            except (json.JSONDecodeError, TypeError):
                 logger.debug("Skipping malformed Brain SQLite record")
+                continue
+            if isinstance(record, dict):
+                records.append(record)
+            else:
+                logger.debug("Skipping non-dict Brain SQLite record")
         return records
 
 
@@ -843,6 +1108,120 @@ def _fallback_candidates(events: List[Dict[str, Any]], top_k: int) -> List[Dict[
 def _advisory_enabled() -> bool:
     """Second cheap guard for the advisory feature (client==None already disables)."""
     return os.environ.get("B200_MEMORY_ADVISORY", "1") not in ("0", "false", "no", "off", "")
+
+
+def _advisory_required() -> bool:
+    """B200_ADVISORY_REQUIRE=1 promotes only memories with an advisory verdict.
+
+    Default remains fail-open for product behavior. Benchmark runs can opt into
+    this when they need the long-term store to represent the advisory path
+    rather than fallback promote-all on transient model/API failures.
+    """
+    return os.environ.get("B200_ADVISORY_REQUIRE", "").lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+        "",
+    )
+
+
+def _strict_promotion_enabled() -> bool:
+    """BRAIN_STRICT_PROMOTION=1 opts into staged thresholds; default OFF (promote-all)."""
+    return os.environ.get("BRAIN_STRICT_PROMOTION", "").lower() not in ("0", "false", "no", "off", "")
+
+
+def _graph_search_enabled() -> bool:
+    """BRAIN_GRAPH_SEARCH=1 opts into 1-hop graph expansion; default OFF."""
+    return os.environ.get("BRAIN_GRAPH_SEARCH", "").lower() not in ("0", "false", "no", "off", "")
+
+
+# Strict staged promotion, ported from the Brain library policy
+# (~/zep/brain/docs/consolidation-promotion-policy.md): promote only when
+# youngGeneration.importance >= 0.60, youngGeneration.stability >= 0.55, and
+# promotionScore >= 0.65. The library's planConsolidationPromotions() pipeline
+# requires parked short-term-generation records and identity-bearing memory
+# graphs that the episode->candidate shape does not have, so the documented
+# threshold gates are applied here in Python (see vendor/agent-brain/VENDOR.md).
+# With only young-generation signals the 0.35/0.35 policy weights normalize to
+# an even importance/stability split for promotionScore.
+_STRICT_MIN_IMPORTANCE = 0.60
+_STRICT_MIN_STABILITY = 0.55
+_STRICT_MIN_PROMOTION_SCORE = 0.65
+_IMPORTANCE_SIGNALS = {
+    "taskRelevance",
+    "userSpecificity",
+    "explicitMemoryWrite",
+    "externalEvidence",
+    "evidenceCoverage",
+    "delegation",
+    "memoryUseDecision",
+}
+_STABILITY_SIGNALS = {
+    "stability",
+    "repeatRecall",
+    "repeatedRecall",
+    "crossEpisodeConsistency",
+    "reinforcementCount",
+    "sessionBoundary",
+}
+# Ephemeral signals never count as promotion evidence: every conversation turn
+# carries recency=1.0, which would otherwise let plain turns pass strict mode.
+_EPHEMERAL_SIGNALS = {"recency"}
+
+
+def _signal_family_mean(signals: Dict[str, Any], family: set[str], fallback: float) -> float:
+    """Mean of a candidate's signals within one family; ``fallback`` when absent."""
+    values = [
+        float(value)
+        for name, value in signals.items()
+        if name in family and isinstance(value, (int, float)) and not isinstance(value, bool)
+    ]
+    return sum(values) / len(values) if values else fallback
+
+
+def _unclassified_signal_fallback(signals: Dict[str, Any]) -> float:
+    """Fallback aggregate for an absent signal family.
+
+    Mean of the candidate's non-ephemeral signals that belong to NEITHER
+    family (the only evidence not already consumed by the other channel);
+    empty -> conservative 0.0. Excluding the ephemeral ``recency`` signal is
+    what keeps plain conversation turns from passing strict mode on freshness
+    alone.
+    """
+    values = [
+        float(value)
+        for name, value in signals.items()
+        if name not in _IMPORTANCE_SIGNALS
+        and name not in _STABILITY_SIGNALS
+        and name not in _EPHEMERAL_SIGNALS
+        and isinstance(value, (int, float))
+        and not isinstance(value, bool)
+    ]
+    return sum(values) / len(values) if values else 0.0
+
+
+def _strict_promotion_gate(
+    candidate: Dict[str, Any], verdict: Optional[Dict[str, Any]]
+) -> tuple[bool, Dict[str, float]]:
+    """Apply the staged thresholds to one candidate; advisory importance wins when present."""
+    signals = candidate.get("signals") if isinstance(candidate.get("signals"), dict) else {}
+    fallback = _unclassified_signal_fallback(signals)
+    importance = _signal_family_mean(signals, _IMPORTANCE_SIGNALS, fallback)
+    if verdict is not None and verdict.get("importance") is not None:
+        importance = float(verdict.get("importance") or 0)
+    stability = _signal_family_mean(signals, _STABILITY_SIGNALS, fallback)
+    promotion_score = 0.5 * importance + 0.5 * stability
+    passes = (
+        importance >= _STRICT_MIN_IMPORTANCE
+        and stability >= _STRICT_MIN_STABILITY
+        and promotion_score >= _STRICT_MIN_PROMOTION_SCORE
+    )
+    return passes, {
+        "importance": round(importance, 4),
+        "stability": round(stability, 4),
+        "promotionScore": round(promotion_score, 4),
+    }
 
 
 def _advisory_threshold() -> float:
@@ -896,34 +1275,24 @@ def _category_for_kind(kind: str) -> str:
 
 
 def _seniority_metrics(episodes: List[Dict[str, Any]], long_term: List[Dict[str, Any]]) -> Dict[str, Any]:
+    # Honest ladder (docs/brain-theta-profile.md): memoryUseDecisionCount counts
+    # ONLY explicit memory.decision episodes; prefetch hits surface separately
+    # as retrievalHitCount and never reach L3 on their own.
     category_counts: Dict[str, int] = {}
     for item in long_term:
         category = str(item.get("category") or "experience")
         category_counts[category] = category_counts.get(category, 0) + 1
-    memory_use_count = sum(1 for episode in episodes if episode.get("kind") == "memory.use")
-    artifact_count = sum(
-        1
-        for episode in episodes
-        if str(episode.get("kind") or "").startswith("file_hub.")
-        or "http://127.0.0.1:3100" in str(episode.get("content") or "")
-    )
-    procedure_count = category_counts.get("procedure", 0)
-    level = "L0 fresh"
-    if long_term:
-        level = "L1 onboarded"
-    if procedure_count or len(long_term) >= 5:
-        level = "L2 practiced"
-    if memory_use_count:
-        level = "L3 senior"
-    if memory_use_count >= 3 and procedure_count >= 2:
-        level = "L4 staff"
+    signals = theta_signals(episodes, long_term)
+    level, _reasons = theta_level(signals)
     return {
         "level": level,
-        "episodeCount": len(episodes),
-        "longTermCount": len(long_term),
-        "procedureCount": procedure_count,
-        "artifactCount": artifact_count,
-        "memoryUseDecisionCount": memory_use_count,
+        "episodeCount": signals["episodeCount"],
+        "longTermCount": signals["longTermCount"],
+        "procedureCount": signals["procedureCount"],
+        "artifactCount": signals["artifactCount"],
+        "repeatSuccessCount": signals["repeatSuccessCount"],
+        "memoryUseDecisionCount": signals["memoryUseDecisionCount"],
+        "retrievalHitCount": signals["retrievalHitCount"],
         "categoryCounts": category_counts,
     }
 
