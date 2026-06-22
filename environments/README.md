@@ -189,6 +189,8 @@ environments/
     │   └── terminalbench2_env.py
     ├── tblite/                   # 100 calibrated tasks (fast TB2 proxy)
     │   └── tblite_env.py
+    ├── longmemeval_s/            # Provider-level long-term memory benchmark
+    │   └── README.md
     └── yc_bench/                 # Long-horizon strategic benchmark
         └── yc_bench_env.py
 ```

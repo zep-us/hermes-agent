@@ -225,6 +225,62 @@ python environments/benchmarks/tblite/tblite_env.py evaluate \
 
 TBLite is a thin subclass of TerminalBench2 — only the dataset and timeouts differ. Created by the OpenThoughts Agent team (Snorkel AI + Bespoke Labs). Dataset: [NousResearch/openthoughts-tblite](https://huggingface.co/datasets/NousResearch/openthoughts-tblite).
 
+### LongMemEval-S (Brain/Dodo Memory)
+
+**Provider-level long-term memory benchmark** for timestamped multi-session chat histories.
+
+| | |
+|---|---|
+| **What it tests** | Long-term memory retrieval and QA over prior chat sessions |
+| **Scoring** | Official QA judge over generated hypotheses; local proxy metrics for smoke runs |
+| **Sandbox** | Local Brain memory store per question |
+| **Tools** | Brain memory provider; optional OpenAI-compatible reader |
+| **Tasks** | 500 official LongMemEval-S questions |
+| **Output** | `question_id` / `hypothesis` JSONL compatible with LongMemEval `evaluate_qa.py` |
+
+```bash
+# Download and run a smoke subset with the deterministic local reader
+python scripts/longmemeval_s_benchmark.py \
+    --download-official \
+    --data data/longmemeval_s_cleaned.json \
+    --limit 3
+
+# Full QA-hypothesis generation for official judge evaluation
+python scripts/longmemeval_s_benchmark.py \
+    --data data/longmemeval_s_cleaned.json \
+    --output environments/benchmarks/evals/longmemeval-s/dodo-brain-hypotheses.jsonl \
+    --agent-id dodo \
+    --reader openai \
+    --reader-base-url "${OPENAI_BASE_URL:-https://cliproxy.zep.works/v1}" \
+    --reader-api-key-env OPENAI_API_KEY \
+    --reader-model gpt-5.5 \
+    --top-k 50 \
+    --query-mode expanded \
+    --tier-policy short-first \
+    --context-mode full \
+    --snippets-per-memory 8 \
+    --window-lines 1 \
+    --consolidate-interval 0
+```
+
+The runner is documented in `environments/benchmarks/longmemeval_s/README.md`.
+Its local contains/exact metrics are deterministic regression proxies only; use
+the official LongMemEval evaluator, or the OpenAI-compatible wrapper
+`scripts/longmemeval_s_judge.py`, for QA accuracy claims. Keep retrieval
+metrics such as answer-session recall separate from QA accuracy. Raw LongMemEval
+history is stored as short-term episodes first; long-term entries are produced
+through Brain consolidation rather than direct label-aware indexing. The runner
+aliases raw LongMemEval session IDs before writing memory or reader context so
+official `answer_*` session markers are not exposed to the reader, and it omits
+raw question IDs from memory text because abstention rows can be encoded in
+those IDs. For verified API QA runs, `--tier-policy short-first` keeps both
+tiers in retrieval while ordering raw short-term episodes before long-term
+candidates for reader context. `--context-mode full` then gives the reader
+complete adjacent turn evidence from those selected memories. The `expanded`
+query mode adds label-free domain terms for broad category questions such as
+"doctor", "appliance", and "sports event" so recall does not depend on exact
+wording alone.
+
 ### YC-Bench
 
 **Long-horizon strategic benchmark** — the agent plays CEO of an AI startup.
